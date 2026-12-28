@@ -213,61 +213,6 @@ namespace display_device {
     bool isTopologyChangeBlocked(const bool change_is_needed, const bool is_cached, const ActiveTopology &initial_topology, const EnumeratedDeviceList &devices) {
       return change_is_needed && is_cached && isTopologyUnavailable(initial_topology, devices);
     }
-
-    /**
-     * @brief Find the active devices that no session has activated, in case the current topology is used as the base.
-     *
-     * While all the original devices are away, the modified topology is the current one. It can include a display
-     * that was enabled outside of a session, which must not be taken for a stream-only display once the recovery runs.
-     * @param cached_state Persisted state currently loaded, if any.
-     * @param initial_topology Topology of the initial state that will be persisted.
-     * @param topology_before_changes Currently active topology.
-     * @param devices Currently enumerated devices.
-     * @return Device IDs to keep out of the stream-only set, or an empty set if the current topology is not the base.
-     */
-    StringSet collectAdoptedDevices(const std::optional<SingleDisplayConfigState> &cached_state, const ActiveTopology &initial_topology, const ActiveTopology &topology_before_changes, const EnumeratedDeviceList &devices) {
-      if (!cached_state || !isTopologyUnavailable(initial_topology, devices)) {
-        return {};
-      }
-
-      const auto &previous {cached_state->m_modified};
-      const auto previous_ids {win_utils::flattenTopology(previous.m_topology)};
-      StringSet adopted;
-      for (const auto &id : win_utils::flattenTopology(topology_before_changes)) {
-        // A device adopted earlier is a part of the previous modified topology by now.
-        if (previous.m_adopted_devices.contains(id) || (!previous_ids.contains(id) && !previous.m_activated_devices.contains(id))) {
-          adopted.insert(id);
-        }
-      }
-      return adopted;
-    }
-
-    /**
-     * @brief Fill missing modes without assigning two resolutions to one clone group.
-     * @param topology Active display groups.
-     * @param cached Original modes of active displays from the previous session.
-     * @param current Live modes of the active displays.
-     * @return Original modes with a shared clone resolution and per-display refresh rates.
-     */
-    DeviceDisplayModeMap mergeOriginalModes(const ActiveTopology &topology, const DeviceDisplayModeMap &cached, const DeviceDisplayModeMap &current) {
-      auto modes {cached};
-      modes.insert(current.begin(), current.end());
-      for (const auto &group : topology) {
-        const auto saved {std::ranges::find_if(group, [&cached](const auto &id) {
-          return cached.contains(id);
-        })};
-        if (saved == group.end()) {
-          continue;
-        }
-
-        for (const auto &id : group) {
-          if (const auto mode {modes.find(id)}; mode != modes.end() && !cached.contains(id)) {
-            mode->second.m_resolution = cached.at(*saved).m_resolution;
-          }
-        }
-      }
-      return modes;
-    }
   }  // namespace
 
   SettingsManager::ApplyResult SettingsManager::applySettings(const SingleDisplayConfiguration &config) {
@@ -456,7 +401,6 @@ namespace display_device {
     }
 
     new_state.m_modified.m_topology = new_topology;
-    new_state.m_modified.m_adopted_devices = collectAdoptedDevices(cached_state, new_state.m_initial.m_topology, topology_before_changes, devices);
     return std::make_tuple(new_state, device_to_configure, additional_devices_to_configure);
   }
 
@@ -548,8 +492,9 @@ namespace display_device {
     }
 
     // A display can be active without a cached entry, e.g. one cloned while the original displays are away.
-    // Its current mode is the one to keep, and the modes of a clone group can only be set together and with one resolution.
-    const auto original_display_modes {mergeOriginalModes(new_state.m_modified.m_topology, cached_display_modes, current_display_modes)};
+    // Its current mode is the one to keep, and the modes of a clone group can only be set together.
+    auto original_display_modes {cached_display_modes};
+    original_display_modes.insert(current_display_modes.begin(), current_display_modes.end());
 
     auto &dd_api {*m_dd_api};
     const auto try_change {[&current_display_modes, &dd_api, &guard_fn, &new_state, &system_settings_touched](const DeviceDisplayModeMap &new_modes, const auto info_preamble, const auto error_log) {
